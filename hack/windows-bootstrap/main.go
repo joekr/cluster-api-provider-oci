@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -84,6 +85,29 @@ func generate(template []byte, sources map[string][]byte) ([]byte, error) {
 	return []byte(output.String()), nil
 }
 
+func atomicWrite(path string, content io.Reader) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	file, err := os.CreateTemp(filepath.Dir(path), ".windows-bootstrap-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(file.Name())
+	defer file.Close()
+	if err := file.Chmod(info.Mode().Perm()); err != nil {
+		return err
+	}
+	if _, err := io.Copy(file, content); err != nil {
+		return err
+	}
+	if err := file.Close(); err != nil {
+		return err
+	}
+	return os.Rename(file.Name(), path)
+}
+
 func run(check bool) error {
 	template, err := os.ReadFile(templatePath)
 	if err != nil {
@@ -106,7 +130,7 @@ func run(check bool) error {
 		}
 		return nil
 	}
-	return os.WriteFile(templatePath, generated, 0644)
+	return atomicWrite(templatePath, bytes.NewReader(generated))
 }
 
 func main() {

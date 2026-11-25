@@ -19,10 +19,12 @@ package main
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"unicode/utf8"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -205,5 +207,37 @@ func TestGenerateValidation(t *testing.T) {
 				t.Fatalf("error = %v, want error %v", err, tt.wantError)
 			}
 		})
+	}
+}
+
+func TestAtomicWrite(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "template.yaml")
+	original := []byte("manual content outside generator markers\n")
+	if err := os.WriteFile(path, original, 0600); err != nil {
+		t.Fatal(err)
+	}
+	failure := fmt.Errorf("partial read")
+	if err := atomicWrite(path, io.MultiReader(strings.NewReader("partial"), iotest.ErrReader(failure))); err != failure {
+		t.Fatalf("error = %v, want %v", err, failure)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil || !bytes.Equal(got, original) {
+		t.Fatalf("original content = %q, error = %v", got, err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("directory entries = %v, error = %v", entries, err)
+	}
+	if err := atomicWrite(path, strings.NewReader("updated\n")); err != nil {
+		t.Fatal(err)
+	}
+	got, err = os.ReadFile(path)
+	if err != nil || string(got) != "updated\n" {
+		t.Fatalf("updated content = %q, error = %v", got, err)
+	}
+	info, err := os.Stat(path)
+	if err != nil || info.Mode().Perm() != 0600 {
+		t.Fatalf("updated permissions = %v, error = %v", info, err)
 	}
 }
