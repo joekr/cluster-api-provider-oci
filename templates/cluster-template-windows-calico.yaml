@@ -185,6 +185,26 @@ spec:
                     destinationPortRange:
                       max: 4789
                       min: 4789
+              - ingressRule:
+                  isStateless: false
+                  source: "10.0.0.0/29"
+                  protocol: "6"
+                  sourceType: "CIDR_BLOCK"
+                  description: "Calico Typha from control plane nodes"
+                  tcpOptions:
+                    destinationPortRange:
+                      max: 5473
+                      min: 5473
+              - ingressRule:
+                  isStateless: false
+                  source: "10.0.64.0/20"
+                  protocol: "6"
+                  sourceType: "CIDR_BLOCK"
+                  description: "Calico Typha from worker nodes"
+                  tcpOptions:
+                    destinationPortRange:
+                      max: 5473
+                      min: 5473
           - name: worker
             role: worker
             egressRules:
@@ -264,6 +284,26 @@ spec:
                     destinationPortRange:
                       max: 4789
                       min: 4789
+              - ingressRule:
+                  isStateless: false
+                  source: "10.0.0.0/29"
+                  protocol: "6"
+                  sourceType: "CIDR_BLOCK"
+                  description: "Calico Typha from control plane nodes"
+                  tcpOptions:
+                    destinationPortRange:
+                      max: 5473
+                      min: 5473
+              - ingressRule:
+                  isStateless: false
+                  source: "10.0.64.0/20"
+                  protocol: "6"
+                  sourceType: "CIDR_BLOCK"
+                  description: "Calico Typha from worker nodes"
+                  tcpOptions:
+                    destinationPortRange:
+                      max: 5473
+                      min: 5473
           - name: service-lb
             role: service-lb
             egressRules:
@@ -398,7 +438,6 @@ spec:
         ocpus: "${OCI_NODE_MACHINE_TYPE_OCPUS=1}"
       vnicAttachments:
         - displayName: "CalicoNic"
-          nicIndex: 1 # second nic must be used for hyper-v
       metadata:
         ssh_authorized_keys: "${OCI_SSH_KEY}"
       isPvEncryptionInTransitEnabled: ${OCI_NODE_PV_TRANSIT_ENCRYPTION=true}
@@ -418,14 +457,294 @@ spec:
           criSocket: npipe:////./pipe/containerd-containerd
           kubeletExtraArgs:
             cloud-provider: external
-            provider-id: oci://{{ ds.meta_data["instance_id"] }}
-            feature-gates: WindowsHostProcessContainers=true
+            hostname-override: capoci-windows-node-name
+            provider-id: oci://capoci-windows-instance-id
             v: "2"
             windows-priorityclass: ABOVE_NORMAL_PRIORITY_CLASS
-          name: '{{ ds.meta_data["local_hostname"] }}'
+          name: capoci-windows-node-name
+      files:
+        - path: 'C:\Program Files\CAPOCI\windows-kubelet.ps1'
+          content: |
+            $ErrorActionPreference = 'Stop'
+            $headers = @{Authorization = 'Bearer Oracle'}
+            $instance = Invoke-RestMethod -UseBasicParsing -TimeoutSec 5 -Headers $headers -Uri 'http://169.254.169.254/opc/v2/instance/'
+            $name = $instance.displayName
+            $id = $instance.id
+            if ($name.Length -gt 253 -or $name -cnotmatch '^[a-z0-9](?:[-a-z0-9]*[a-z0-9])?(?:\.[a-z0-9](?:[-a-z0-9]*[a-z0-9])?)*$' -or
+                $id -cnotmatch '^ocid1\.instance\.[a-z0-9-]+\.[a-z0-9-]+\.[a-z0-9]+$') {
+                throw 'OCI metadata did not provide a valid CAPOCI node name and instance ID'
+            }
+
+            $join = Join-Path $env:SystemDrive 'run\kubeadm\kubeadm-join-config.yaml'
+            $config = [IO.File]::ReadAllText($join)
+            if (!$config.Contains('capoci-windows-node-name') -or !$config.Contains('oci://capoci-windows-instance-id')) {
+                throw 'The kubeadm join config is missing CAPOCI node identity placeholders'
+            }
+            $config = $config.Replace('capoci-windows-node-name', $name).Replace('oci://capoci-windows-instance-id', "oci://$id")
+            [IO.File]::WriteAllText($join, $config)
+
+            Stop-Service kubelet -Force
+            Set-Service kubelet -StartupType Automatic
+            $kubelet = Get-CimInstance -ClassName Win32_Service -Filter "Name='kubelet'"
+            if ($kubelet.PathName -match '(?i)kubelet\.exe"?\s+--windows-service') {
+                # The native image-builder service does not read kubeadm-flags.env.
+                $command = $kubelet.PathName -replace '\s+--(?:hostname-override|provider-id|cloud-provider|v|windows-priorityclass)=(?:"[^"]*"|\S+)', ''
+                $command += " --hostname-override=$name --cloud-provider=external --provider-id=oci://$id --v=2 --windows-priorityclass=ABOVE_NORMAL_PRIORITY_CLASS"
+                $change = Invoke-CimMethod -InputObject $kubelet -MethodName Change -Arguments @{PathName = $command}
+                $updated = Get-CimInstance -ClassName Win32_Service -Filter "Name='kubelet'"
+                if ($change.ReturnValue -ne 0 -or $updated.PathName -ne $command -or $updated.StartMode -ne 'Auto') {
+                    throw "Could not persist the kubelet service flags ($($change.ReturnValue))"
+                }
+            }
+            Write-Output "CAPOCI configured kubelet identity for $name"
+        - path: 'C:\Program Files\CAPOCI\windows-calico-network.ps1'
+          content: |
+            param([switch]$CheckReady, [string]$AdapterName, [object]$Overlay, [object]$Vnic)
+
+            $ErrorActionPreference = 'Stop'
+            $ProgressPreference = 'SilentlyContinue'
+            $networkFile = Join-Path $PSScriptRoot 'secondary-network.json'
+            $peerCidrs = @('${WINDOWS_CALICO_VXLAN_PEER_CIDRS:=10.0.0.0/29,10.0.64.0/20}' -split ',' | ForEach-Object { $_.Trim() } | Sort-Object -Unique)
+            if (!$CheckReady) {
+                if (!$Vnic.virtualRouterIp -or !$Vnic.subnetCidrBlock) { throw 'OCI IMDS did not provide the secondary VNIC routing details' }
+                $network = $Vnic | Select-Object privateIp, subnetCidrBlock, virtualRouterIp | ConvertTo-Json -Compress
+                [IO.File]::WriteAllText($networkFile, $network)
+                if ($peerCidrs | Where-Object { $_ -notmatch '^(?:\d{1,3}\.){3}\d{1,3}/(?:[1-9]|[12]\d|3[0-2])$' }) {
+                    throw 'WINDOWS_CALICO_VXLAN_PEER_CIDRS must contain IPv4 subnet CIDRs'
+                }
+                $rule = 'CAPOCI-Calico-VXLAN'
+                $sources = @($peerCidrs + $Vnic.subnetCidrBlock | Sort-Object -Unique)
+                $existing = Get-NetFirewallRule -Name $rule -ErrorAction SilentlyContinue
+                if ($existing) {
+                    $existing | Get-NetFirewallAddressFilter | Set-NetFirewallAddressFilter -RemoteAddress $sources | Out-Null
+                } else {
+                    New-NetFirewallRule -Name $rule -DisplayName 'CAPOCI Calico VXLAN' -Direction Inbound -Action Allow `
+                        -Protocol UDP -LocalPort 4789 -RemoteAddress $sources | Out-Null
+                }
+                return
+            }
+
+            $Vnic = [IO.File]::ReadAllText($networkFile) | ConvertFrom-Json
+            $address = @(Get-NetIPAddress -IPAddress $Vnic.privateIp -AddressFamily IPv4 -AddressState Preferred -ErrorAction SilentlyContinue |
+                Where-Object InterfaceAlias -eq "vEthernet ($AdapterName)")
+            if ($address.Count -ne 1 -or !($Overlay.Policies | Where-Object Type -eq 'HostRoute')) { exit 1 }
+            $podBlocks = @($Overlay.Subnets | ForEach-Object AddressPrefix | Where-Object { $_ -match '^\d{1,3}(?:\.\d{1,3}){3}/\d{1,2}$' })
+            if (!$podBlocks.Count) { exit 1 }
+
+            # HNS rebuilds the adapter and drops its active routes on reboot.
+            $prefixes = @($peerCidrs | Where-Object { $_ -ne $Vnic.subnetCidrBlock }) + $podBlocks
+            foreach ($prefix in ($prefixes | Sort-Object -Unique)) {
+                $route = @{
+                    PolicyStore = 'ActiveStore'
+                    DestinationPrefix = $prefix
+                    InterfaceIndex = $address[0].InterfaceIndex
+                    NextHop = $Vnic.virtualRouterIp
+                }
+                if (!(Get-NetRoute @route -ErrorAction SilentlyContinue)) {
+                    # Another CNI ADD may install the same route concurrently.
+                    New-NetRoute @route -RouteMetric 1 -ErrorAction SilentlyContinue | Out-Null
+                    if (!(Get-NetRoute @route -ErrorAction SilentlyContinue)) { exit 1 }
+                }
+            }
+            exit 0
+        - path: 'C:\Program Files\CAPOCI\windows-calico.ps1'
+          content: |
+            param([switch]$CheckReady)
+
+            $ErrorActionPreference = 'Stop'
+            $ProgressPreference = 'SilentlyContinue'
+            $adapterName = 'Ethernet 2'
+            $gateDir = Join-Path $env:ProgramData 'CAPOCI\Calico'
+            $addressFile = Join-Path $gateDir 'secondary-ip'
+
+            if ($CheckReady) {
+                $boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToString('G')
+                $calicoBoot = (Get-ItemProperty 'HKLM:\Software\Tigera\Calico' -Name LastBootTime -ErrorAction SilentlyContinue).LastBootTime
+                if ($calicoBoot -ne $boot) { exit 1 }
+
+                $address = [IO.File]::ReadAllText($addressFile)
+                $networks = Get-HnsNetwork
+                $external = @($networks | Where-Object {
+                    $_.Name -eq 'External' -and $_.NetworkAdapterName -eq $adapterName -and $_.ManagementIP -eq $address
+                })
+                $overlay = @($networks | Where-Object {
+                    $_.Name -eq 'Calico' -and $_.Type -eq 'Overlay' -and $_.ManagementIP -eq $address
+                })
+                $endpoint = @(Get-HnsEndpoint | Where-Object { $_.Name -eq 'Calico_ep' -and $_.VirtualNetworkName -eq 'Calico' })
+                if ($external.Count -ne 1 -or $overlay.Count -ne 1 -or $endpoint.Count -ne 1) { exit 1 }
+                & (Join-Path $gateDir 'windows-calico-network.ps1') -CheckReady -AdapterName $adapterName -Overlay $overlay[0]
+                exit $LASTEXITCODE
+            }
+
+            # The route to IMDS identifies the primary even when both VNICs use physical NIC 0.
+            $headers = @{Authorization = 'Bearer Oracle'}
+            # OCI's first-boot setup can disable the second VNIC, then removes this helper during cleanup.
+            $ociSetupHelper = Join-Path $env:windir 'Panther\Specialize-Helper.ps1'
+            for ($attempt = 0; $attempt -lt 180; $attempt++) {
+                if (Test-Path -LiteralPath $ociSetupHelper) {
+                    if ($attempt -eq 0) { Write-Output 'Waiting for OCI Windows setup to finish' }
+                    Start-Sleep -Seconds 5
+                    continue
+                }
+                $source = @(Find-NetRoute -RemoteIPAddress '169.254.169.254' | Where-Object IPAddress)
+                $vnics = Invoke-RestMethod -UseBasicParsing -TimeoutSec 5 -Headers $headers -Uri 'http://169.254.169.254/opc/v2/vnics/'
+                if ($source.Count -ne 1 -or @($vnics | Where-Object privateIp -eq $source[0].IPAddress).Count -ne 1) {
+                    throw 'Could not identify the OCI primary VNIC from the IMDS route'
+                }
+                $secondary = @($vnics | Where-Object privateIp -ne $source[0].IPAddress)
+                if ($secondary.Count -gt 1) { throw 'Windows Calico bootstrap expects exactly one secondary VNIC' }
+                if ($secondary.Count -eq 1) {
+                    $mac = $secondary[0].macAddr -replace '[:-]', ''
+                    $adapters = @(Get-NetAdapter -IncludeHidden | Where-Object { ($_.MacAddress -replace '[:-]', '') -eq $mac })
+                    if ($adapters.Count -gt 1) { $adapters = @($adapters | Where-Object HardwareInterface) }
+                    if ($adapters.Count -eq 1) { break }
+                }
+                Start-Sleep -Seconds 5
+            }
+            if (Test-Path -LiteralPath $ociSetupHelper) { throw 'OCI Windows setup did not finish' }
+            if ($secondary.Count -ne 1 -or $adapters.Count -ne 1) { throw 'The secondary OCI VNIC did not appear in Windows' }
+            $vnic = $secondary[0]
+            $adapter = $adapters[0]
+            if ($adapter.Status -in @('Disabled', 'Not Present')) {
+                $device = @(Get-PnpDevice -PresentOnly -Class Net | Where-Object FriendlyName -eq $adapter.InterfaceDescription)
+                if ($device.Count -ne 1 -or $device[0].Problem -ne 'CM_PROB_DISABLED') {
+                    throw "Cannot enable secondary adapter $($adapter.InterfaceDescription)"
+                }
+                Enable-PnpDevice -InstanceId $device[0].InstanceId -Confirm:$false
+            }
+            if ($adapter.Name -ne $adapterName) {
+                Rename-NetAdapter -Name $adapter.Name -NewName $adapterName
+            }
+
+            $assigned = @(Get-NetIPAddress -IPAddress $vnic.privateIp -ErrorAction SilentlyContinue)
+            if ($assigned.Count -eq 0) {
+                $prefix = [int]($vnic.subnetCidrBlock.Split('/')[1])
+                Set-NetIPInterface -InterfaceAlias $adapterName -AddressFamily IPv4 -Dhcp Disabled
+                New-NetIPAddress -InterfaceAlias $adapterName -IPAddress $vnic.privateIp -PrefixLength $prefix | Out-Null
+            } elseif ($assigned.Count -ne 1 -or $assigned[0].InterfaceAlias -notin @($adapterName, "vEthernet ($adapterName)")) {
+                throw "Secondary IP $($vnic.privateIp) is assigned to an unexpected adapter"
+            }
+            for ($attempt = 0; $attempt -lt 15; $attempt++) {
+                $preferred = Get-NetIPAddress -IPAddress $vnic.privateIp -AddressState Preferred -ErrorAction SilentlyContinue
+                if ($preferred) { break }
+                Start-Sleep -Seconds 2
+            }
+            if (!$preferred) { throw "Secondary IP $($vnic.privateIp) is unavailable" }
+
+            $gateBin = Join-Path $gateDir 'bin'
+            New-Item -ItemType Directory -Path $gateBin -Force | Out-Null
+            & icacls.exe $gateDir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' /T | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw 'Could not secure the Calico startup gate directory' }
+            Copy-Item -LiteralPath $PSCommandPath -Destination (Join-Path $gateDir 'windows-calico.ps1') -Force
+            Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'windows-calico-network.ps1') -Destination $gateDir -Force
+            [IO.File]::WriteAllText($addressFile, $vnic.privateIp)
+            & (Join-Path $gateDir 'windows-calico-network.ps1') -Vnic $vnic
+
+            # Compile a small console shim with Windows PowerShell. The operator owns the real CNI binary.
+            $shim = @'
+            using System;
+            using System.Diagnostics;
+            using System.IO;
+            using System.Threading.Tasks;
+
+            internal static class CalicoStartupGate
+            {
+                private static int Retry()
+                {
+                    Console.WriteLine("{\"code\":11,\"msg\":\"CAPOCI Calico network is not ready for this Windows boot\"}");
+                    return 1;
+                }
+
+                public static int Main()
+                {
+                    string shimDirectory = AppDomain.CurrentDomain.BaseDirectory;
+                    if (Environment.GetEnvironmentVariable("CNI_COMMAND") == "ADD")
+                    {
+                        string script = Path.Combine(Path.GetDirectoryName(shimDirectory.TrimEnd('\\')), "windows-calico.ps1");
+                        string powershell = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
+                        var check = new ProcessStartInfo(powershell, "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"" + script + "\" -CheckReady");
+                        check.UseShellExecute = false;
+                        check.RedirectStandardOutput = true;
+                        check.RedirectStandardError = true;
+                        using (var process = Process.Start(check))
+                        {
+                            var output = process.StandardOutput.ReadToEndAsync();
+                            var errors = process.StandardError.ReadToEndAsync();
+                            if (!process.WaitForExit(12000))
+                            {
+                                process.Kill();
+                                return Retry();
+                            }
+                            Task.WaitAll(output, errors);
+                            if (process.ExitCode != 0) return Retry();
+                        }
+                    }
+
+                    foreach (string directory in (Environment.GetEnvironmentVariable("CNI_PATH") ?? "").Split(Path.PathSeparator))
+                    {
+                        if (!Path.IsPathRooted(directory)) continue;
+                        if (String.Equals(Path.GetFullPath(directory).TrimEnd('\\', '/'), shimDirectory.TrimEnd('\\', '/'), StringComparison.OrdinalIgnoreCase)) continue;
+                        string realPlugin = Path.Combine(directory, "calico.exe");
+                        if (!File.Exists(realPlugin)) continue;
+                        var start = new ProcessStartInfo(realPlugin);
+                        start.UseShellExecute = false;
+                        start.RedirectStandardInput = true;
+                        start.RedirectStandardOutput = true;
+                        start.RedirectStandardError = true;
+                        using (var plugin = Process.Start(start))
+                        {
+                            var output = plugin.StandardOutput.BaseStream.CopyToAsync(Console.OpenStandardOutput());
+                            var errors = plugin.StandardError.BaseStream.CopyToAsync(Console.OpenStandardError());
+                            using (var input = plugin.StandardInput.BaseStream)
+                                Console.OpenStandardInput().CopyTo(input);
+                            Task.WaitAll(output, errors);
+                            plugin.WaitForExit();
+                            return plugin.ExitCode;
+                        }
+                    }
+                    Console.WriteLine("{\"code\":11,\"msg\":\"CAPOCI could not find the operator-installed Calico CNI binary\"}");
+                    return 1;
+                }
+            }
+            '@
+            $gateExe = Join-Path $gateBin 'calico.exe'
+            if (!(Test-Path -LiteralPath $gateExe)) {
+                Add-Type -TypeDefinition $shim -Language CSharp -OutputAssembly $gateExe -OutputType ConsoleApplication
+            }
+
+            $containerd = Join-Path $env:ProgramFiles 'containerd\containerd.exe'
+            $config = Join-Path $env:ProgramFiles 'containerd\config.toml'
+            $contents = [IO.File]::ReadAllText($config)
+            $criCni = [regex]'(?ms)^[ \t]*\[plugins\.[''"]io\.containerd\.cri\.v1\.runtime[''"]\.cni\][^\r\n]*\r?\n.*?(?=^[ \t]*\[|\z)'
+            $section = $criCni.Match($contents)
+            $binDirs = [regex]'(?m)^(?<indent>[ \t]*)bin_dirs[ \t]*=[ \t]*\[(?<dirs>[^\r\n]+)\][ \t]*\r?$'
+            $dirs = $binDirs.Match($section.Value)
+            if (!$dirs.Success) { throw 'Windows Calico startup gate requires containerd 2.1+ with CRI CNI bin_dirs configured' }
+
+            $path = $gateBin.Replace('\', '/')
+            if (!$dirs.Groups['dirs'].Value.TrimStart().StartsWith("'$path',")) {
+                if ((Get-Service kubelet).Status -eq 'Running') { throw 'Install the Windows Calico startup gate before kubeadm joins the node' }
+                $newLine = $dirs.Groups['indent'].Value + "bin_dirs = ['$path', " + $dirs.Groups['dirs'].Value + ']'
+                $newSection = $section.Value.Remove($dirs.Index, $dirs.Length).Insert($dirs.Index, $newLine)
+                $updated = $contents.Remove($section.Index, $section.Length).Insert($section.Index, $newSection)
+                $pending = "$config.capoci-pending"
+                [IO.File]::WriteAllText($pending, $updated)
+                & $containerd --config $pending config dump | Out-Null
+                if ($LASTEXITCODE -ne 0) { throw 'containerd rejected the staged startup gate configuration' }
+                $backup = "$config.capoci-original"
+                [IO.File]::Replace($pending, $config, $backup)
+                try {
+                    Restart-Service containerd
+                } catch {
+                    Copy-Item -LiteralPath $backup -Destination $config -Force
+                    Start-Service containerd
+                    throw
+                }
+            }
+            Write-Output "CAPOCI configured $adapterName ($($vnic.privateIp)) and installed the Calico startup gate"
       preKubeadmCommands:
-        - powershell C:\Windows\Setup\Scripts\enable_second_nic.ps1
-        - powershell C:\Users\opc\attach_secondary_vnic.ps1 > C:\Users\opc\attach_secondary_vnic_log.txt
+        - powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "C:\Program Files\CAPOCI\windows-kubelet.ps1" || exit /b 1
+        - powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "C:\Program Files\CAPOCI\windows-calico.ps1" || exit /b 1
 ---
 apiVersion: cluster.x-k8s.io/v1beta1
 kind: MachineDeployment
