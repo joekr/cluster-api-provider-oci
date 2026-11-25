@@ -1,0 +1,48 @@
+param([switch]$CheckReady, [string]$AdapterName, [object]$Overlay, [object]$Vnic)
+
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+$networkFile = Join-Path $PSScriptRoot 'secondary-network.json'
+$peerCidrs = @('${WINDOWS_CALICO_VXLAN_PEER_CIDRS:=10.0.0.0/29,10.0.64.0/20}' -split ',' | ForEach-Object { $_.Trim() } | Sort-Object -Unique)
+if (!$CheckReady) {
+    if (!$Vnic.virtualRouterIp -or !$Vnic.subnetCidrBlock) { throw 'OCI IMDS did not provide the secondary VNIC routing details' }
+    $network = $Vnic | Select-Object privateIp, subnetCidrBlock, virtualRouterIp | ConvertTo-Json -Compress
+    [IO.File]::WriteAllText($networkFile, $network)
+    if ($peerCidrs | Where-Object { $_ -notmatch '^(?:\d{1,3}\.){3}\d{1,3}/(?:[1-9]|[12]\d|3[0-2])$' }) {
+        throw 'WINDOWS_CALICO_VXLAN_PEER_CIDRS must contain IPv4 subnet CIDRs'
+    }
+    $rule = 'CAPOCI-Calico-VXLAN'
+    $sources = @($peerCidrs + $Vnic.subnetCidrBlock | Sort-Object -Unique)
+    $existing = Get-NetFirewallRule -Name $rule -ErrorAction SilentlyContinue
+    if ($existing) {
+        $existing | Get-NetFirewallAddressFilter | Set-NetFirewallAddressFilter -RemoteAddress $sources | Out-Null
+    } else {
+        New-NetFirewallRule -Name $rule -DisplayName 'CAPOCI Calico VXLAN' -Direction Inbound -Action Allow `
+            -Protocol UDP -LocalPort 4789 -RemoteAddress $sources | Out-Null
+    }
+    return
+}
+
+$Vnic = [IO.File]::ReadAllText($networkFile) | ConvertFrom-Json
+$address = @(Get-NetIPAddress -IPAddress $Vnic.privateIp -AddressFamily IPv4 -AddressState Preferred -ErrorAction SilentlyContinue |
+    Where-Object InterfaceAlias -eq "vEthernet ($AdapterName)")
+if ($address.Count -ne 1 -or !($Overlay.Policies | Where-Object Type -eq 'HostRoute')) { exit 1 }
+$podBlocks = @($Overlay.Subnets | ForEach-Object AddressPrefix | Where-Object { $_ -match '^\d{1,3}(?:\.\d{1,3}){3}/\d{1,2}$' })
+if (!$podBlocks.Count) { exit 1 }
+
+# HNS rebuilds the adapter and drops its active routes on reboot.
+$prefixes = @($peerCidrs | Where-Object { $_ -ne $Vnic.subnetCidrBlock }) + $podBlocks
+foreach ($prefix in ($prefixes | Sort-Object -Unique)) {
+    $route = @{
+        PolicyStore = 'ActiveStore'
+        DestinationPrefix = $prefix
+        InterfaceIndex = $address[0].InterfaceIndex
+        NextHop = $Vnic.virtualRouterIp
+    }
+    if (!(Get-NetRoute @route -ErrorAction SilentlyContinue)) {
+        # Another CNI ADD may install the same route concurrently.
+        New-NetRoute @route -RouteMetric 1 -ErrorAction SilentlyContinue | Out-Null
+        if (!(Get-NetRoute @route -ErrorAction SilentlyContinue)) { exit 1 }
+    }
+}
+exit 0

@@ -464,7 +464,8 @@ spec:
           name: capoci-windows-node-name
       files:
         - path: 'C:\Program Files\CAPOCI\windows-kubelet.ps1'
-          content: |
+          # BEGIN windows-kubelet.ps1
+          content: |2
             $ErrorActionPreference = 'Stop'
             $headers = @{Authorization = 'Bearer Oracle'}
             $instance = Invoke-RestMethod -UseBasicParsing -TimeoutSec 5 -Headers $headers -Uri 'http://169.254.169.254/opc/v2/instance/'
@@ -497,8 +498,10 @@ spec:
                 }
             }
             Write-Output "CAPOCI configured kubelet identity for $name"
+          # END windows-kubelet.ps1
         - path: 'C:\Program Files\CAPOCI\windows-calico-network.ps1'
-          content: |
+          # BEGIN windows-calico-network.ps1
+          content: |2
             param([switch]$CheckReady, [string]$AdapterName, [object]$Overlay, [object]$Vnic)
 
             $ErrorActionPreference = 'Stop'
@@ -547,8 +550,10 @@ spec:
                 }
             }
             exit 0
+          # END windows-calico-network.ps1
         - path: 'C:\Program Files\CAPOCI\windows-calico.ps1'
-          content: |
+          # BEGIN windows-calico.ps1
+          content: |2
             param([switch]$CheckReady)
 
             $ErrorActionPreference = 'Stop'
@@ -742,6 +747,7 @@ spec:
                 }
             }
             Write-Output "CAPOCI configured $adapterName ($($vnic.privateIp)) and installed the Calico startup gate"
+          # END windows-calico.ps1
       preKubeadmCommands:
         - powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "C:\Program Files\CAPOCI\windows-kubelet.ps1" || exit /b 1
         - powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "C:\Program Files\CAPOCI\windows-calico.ps1" || exit /b 1
