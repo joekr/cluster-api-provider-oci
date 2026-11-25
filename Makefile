@@ -358,8 +358,16 @@ release: clean-release  ## Builds and push container images using the latest git
 release-manifests: $(KUSTOMIZE) $(RELEASE_DIR) ## Builds the manifests to publish with a release
 	$(KUSTOMIZE) build config/default > $(RELEASE_DIR)/infrastructure-components.yaml
 
+.PHONY: generate-windows-template
+generate-windows-template:
+	go run ./hack/windows-bootstrap
+
+.PHONY: verify-windows-template
+verify-windows-template:
+	go run ./hack/windows-bootstrap -check
+
 .PHONY: release-templates
-release-templates: $(RELEASE_DIR)
+release-templates: verify-windows-template $(RELEASE_DIR)
 	cp templates/cluster-template* $(RELEASE_DIR)/
 
 .PHONY: release-metadata
