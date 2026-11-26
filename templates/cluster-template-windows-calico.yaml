@@ -384,8 +384,6 @@ spec:
       kubernetesVersion: ${KUBERNETES_VERSION}
       apiServer:
         certSANs: [localhost, 127.0.0.1]
-        extraArgs:
-          cloud-provider: oci
       dns: {}
       etcd: {}
       networking: {}
