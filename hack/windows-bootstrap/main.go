@@ -24,7 +24,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"unicode/utf8"
 )
 
 const templatePath = "templates/cluster-template-windows-calico-vm.yaml"
@@ -61,10 +60,14 @@ func generate(template []byte, sources map[string][]byte) ([]byte, error) {
 			}
 		}
 		source, ok := sources[name]
-		if !ok || len(source) == 0 || !utf8.Valid(source) || bytes.HasPrefix(source, []byte{0xef, 0xbb, 0xbf}) || bytes.ContainsRune(source, '\r') || source[len(source)-1] != '\n' || bytes.HasSuffix(source, []byte("\n\n")) {
-			return nil, fmt.Errorf("%s must be nonempty UTF-8 with LF lines and one final newline", name)
+		if !ok || len(source) == 0 || source[len(source)-1] != '\n' || bytes.HasSuffix(source, []byte("\n\n")) {
+			return nil, fmt.Errorf("%s must be nonempty with one final newline", name)
 		}
-		if utf8.RuneCount(source) > maxFileCharacters {
+		// Cloudbase-Init writes the script without a BOM. Windows PowerShell 5.1 reads it using the system code page.
+		if bytes.IndexFunc(source, func(r rune) bool { return r != '\n' && r != '\t' && (r < ' ' || r > '~') }) >= 0 {
+			return nil, fmt.Errorf("%s must use ASCII text and LF line endings", name)
+		}
+		if len(source) > maxFileCharacters {
 			return nil, fmt.Errorf("%s exceeds %d characters", name, maxFileCharacters)
 		}
 		output.WriteString(text[last : start+len(begin)])

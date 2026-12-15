@@ -205,7 +205,9 @@ PACKER_VAR_FILES=oci.json make build-oci-windows-2022
 The VM bootstrap requires Windows PowerShell 5.1 and containerd 2.1 or later with a version 3
 configuration. Set the Calico CNI binary directory using `bin_dir` or a single-line `bin_dirs`
 array in `[plugins.'io.containerd.cri.v1.runtime'.cni]`. Use the same directory in the Tigera
-Operator `Installation`.
+Operator `Installation`. Set the directory in the main `config.toml` and remove CNI directory
+overrides from imported configuration files. Bootstrap adds the startup gate as the first directory
+and verifies that containerd will use it.
 
 Generate the VM flavor. The template omits `nicIndex` and discovers the secondary VNIC through
 IMDSv2 during bootstrap.
@@ -254,16 +256,17 @@ Install the [OCI Cloud Controller Manager][install-oci-ccm] on the workload clus
 
 ### Update the VM bootstrap scripts
 
-Edit the PowerShell source files in `templates/windows/`. From the repository root, regenerate and
-check the marked blocks in `templates/cluster-template-windows-calico-vm.yaml`.
+Edit the PowerShell source files in `templates/windows/`. Use ASCII text and LF line endings for
+Windows PowerShell 5.1. From the repository root, regenerate and check the marked blocks in
+`templates/cluster-template-windows-calico-vm.yaml`.
 
 ```bash
 make generate-windows-template
 make verify-windows-template
 ```
 
-Commit the updated template with the source scripts. Release packaging runs the verification target
-to catch drift and enforce the 10,240-character limit per script.
+Commit the updated template with the source scripts. Release packaging checks for drift and enforces
+the 10,240-character limit per script before publishing container images.
 
 
 [block-volume]: https://docs.oracle.com/en-us/iaas/Content/GSG/Tasks/addingstorage.htm

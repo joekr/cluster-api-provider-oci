@@ -183,7 +183,7 @@ func TestGenerateValidation(t *testing.T) {
 		wantError bool
 	}{
 		{"limit", template, []byte(strings.Repeat("a", maxFileCharacters-1) + "\n"), false},
-		{"unicode limit", template, []byte(strings.Repeat("界", maxFileCharacters-1) + "\n"), false},
+		{"non-ASCII", template, []byte("Write-Output 'caf\u00e9'\n"), true},
 		{"oversize", template, []byte(strings.Repeat("a", maxFileCharacters) + "\n"), true},
 		{"unicode oversize", template, []byte(strings.Repeat("界", maxFileCharacters) + "\n"), true},
 		{"BOM", template, []byte("\xef\xbb\xbfline\n"), true},

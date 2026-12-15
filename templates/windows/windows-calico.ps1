@@ -34,35 +34,10 @@ if ($WaitReady -or $CheckReady) {
     exit 1
 }
 
-# The route to IMDS identifies the primary even when both VNICs use physical NIC 0.
-$headers = @{Authorization = 'Bearer Oracle'}
-# OCI's first-boot setup can disable the second VNIC, then removes this helper during cleanup.
-$ociSetupHelper = Join-Path $env:windir 'Panther\Specialize-Helper.ps1'
-for ($attempt = 0; $attempt -lt 180; $attempt++) {
-    if (Test-Path -LiteralPath $ociSetupHelper) {
-        if ($attempt -eq 0) { Write-Output 'Waiting for OCI Windows setup to finish' }
-        Start-Sleep -Seconds 5
-        continue
-    }
-    $source = @(Find-NetRoute -RemoteIPAddress '169.254.169.254' | Where-Object IPAddress)
-    $vnics = Invoke-RestMethod -UseBasicParsing -TimeoutSec 5 -Headers $headers -Uri 'http://169.254.169.254/opc/v2/vnics/'
-    if ($source.Count -ne 1 -or @($vnics | Where-Object privateIp -eq $source[0].IPAddress).Count -ne 1) {
-        throw 'Could not identify the OCI primary VNIC from the IMDS route'
-    }
-    $secondary = @($vnics | Where-Object privateIp -ne $source[0].IPAddress)
-    if ($secondary.Count -gt 1) { throw 'Windows Calico bootstrap expects exactly one secondary VNIC' }
-    if ($secondary.Count -eq 1) {
-        $mac = $secondary[0].macAddr -replace '[:-]', ''
-        $adapters = @(Get-NetAdapter -IncludeHidden | Where-Object { ($_.MacAddress -replace '[:-]', '') -eq $mac })
-        if ($adapters.Count -gt 1) { $adapters = @($adapters | Where-Object HardwareInterface) }
-        if ($adapters.Count -eq 1) { break }
-    }
-    Start-Sleep -Seconds 5
-}
-if (Test-Path -LiteralPath $ociSetupHelper) { throw 'OCI Windows setup did not finish' }
-if ($secondary.Count -ne 1 -or $adapters.Count -ne 1) { throw 'The secondary OCI VNIC did not appear in Windows' }
-$vnic = $secondary[0]
-$adapter = $adapters[0]
+$networkScript = Join-Path $PSScriptRoot 'windows-calico-network.ps1'
+$nic = & $networkScript -DiscoverVnic
+$vnic = $nic.Vnic
+$adapter = $nic.Adapter
 if ($adapter.Status -in @('Disabled', 'Not Present')) {
     $device = @(Get-PnpDevice -PresentOnly -Class Net | Where-Object FriendlyName -eq $adapter.InterfaceDescription)
     if ($device.Count -ne 1 -or $device[0].Problem -ne 'CM_PROB_DISABLED') {
@@ -94,7 +69,7 @@ New-Item -ItemType Directory -Path $gateBin -Force | Out-Null
 & icacls.exe $gateDir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' /T | Out-Null
 if ($LASTEXITCODE -ne 0) { throw 'Could not secure the Calico startup gate directory' }
 Copy-Item -LiteralPath $PSCommandPath -Destination (Join-Path $gateDir 'windows-calico.ps1') -Force
-Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'windows-calico-network.ps1') -Destination $gateDir -Force
+Copy-Item -LiteralPath $networkScript -Destination $gateDir -Force
 [IO.File]::WriteAllText($addressFile, $vnic.privateIp)
 & (Join-Path $gateDir 'windows-calico-network.ps1') -Vnic $vnic
 
@@ -175,28 +150,45 @@ $config = Join-Path $env:ProgramFiles 'containerd\config.toml'
 $contents = [IO.File]::ReadAllText($config)
 $criCni = [regex]'(?ms)^[ \t]*\[plugins\.[''"]io\.containerd\.cri\.v1\.runtime[''"]\.cni\][^\r\n]*\r?\n.*?(?=^[ \t]*\[|\z)'
 $section = $criCni.Match($contents)
-$pattern = '(?m)^(?<indent>[ \t]*)bin_dir(?:s[ \t]*=[ \t]*\[(?<dirs>[^\r\n]+)\]|[ \t]*=[ \t]*(?<dirs>"[^"\r\n]+"|''[^''\r\n]+''))[ \t]*(?=\r?$)'
-$dirs = [regex]::Match($section.Value, $pattern)
+$quotedPath = '"(?:[^"\\\r\n]|\\[^\r\n])+"|''[^''\r\n]+'''
+$pathList = "(?:$quotedPath)(?:[ \t]*,[ \t]*(?:$quotedPath))*[ \t]*,?"
+$setting = [regex]"(?m)^(?<indent>[ \t]*)bin_dir(?:(?<array>s)[ \t]*=[ \t]*\[[ \t]*(?<dirs>$pathList)[ \t]*\]|[ \t]*=[ \t]*(?<dirs>$quotedPath))(?<suffix>[ \t]*(?:#[^\r\n]*)?)(?=\r?$)"
+$dirs = $setting.Match($section.Value)
 if (!$dirs.Success) { throw 'Missing CRI CNI bin_dir or single-line bin_dirs' }
 
 $path = $gateBin.Replace('\', '/')
-if (!$dirs.Groups['dirs'].Value.TrimStart().StartsWith("'$path',")) {
-    if ((Get-Service kubelet).Status -eq 'Running') { throw 'Install the Windows Calico startup gate before kubeadm joins the node' }
-    $newLine = $dirs.Groups['indent'].Value + "bin_dirs = ['$path', " + $dirs.Groups['dirs'].Value + ']'
-    $offset = $section.Index + $dirs.Index
-    $updated = $contents.Remove($offset, $dirs.Length).Insert($offset, $newLine)
-    $pending = "$config.capoci-pending"
-    [IO.File]::WriteAllText($pending, $updated)
-    $dump = & $containerd --config $pending config dump
-    if ($LASTEXITCODE -ne 0 -or !($dump -match '^\s*bin_dirs\s*=')) { throw 'containerd must support bin_dirs' }
-    $backup = "$config.capoci-original"
-    [IO.File]::Replace($pending, $config, $backup)
-    try {
-        Restart-Service containerd
-    } catch {
-        Copy-Item -LiteralPath $backup -Destination $config -Force
-        Start-Service containerd
-        throw
+$gatePath = '(?:''{0}''|"{0}")' -f [regex]::Escape($path)
+$gateFirst = "^$gatePath[ \t]*,[ \t]*(?:$quotedPath)"
+$needsUpdate = $dirs.Groups['dirs'].Value -notmatch $gateFirst
+$pending = "$config.capoci-pending"
+try {
+    $candidate = $config
+    if ($needsUpdate) {
+        if ((Get-Service kubelet).Status -eq 'Running') { throw 'Install the Windows Calico startup gate before kubeadm joins the node' }
+        if ($dirs.Groups['dirs'].Value -match "^$gatePath[ \t]*,?[ \t]*$") { throw 'Configure the Calico CNI binary directory after the gate path' }
+        $newLine = $dirs.Groups['indent'].Value + "bin_dirs = ['$path', " + $dirs.Groups['dirs'].Value + ']' + $dirs.Groups['suffix'].Value
+        $offset = $section.Index + $dirs.Index
+        $updated = $contents.Remove($offset, $dirs.Length).Insert($offset, $newLine)
+        [IO.File]::WriteAllText($pending, $updated)
+        $candidate = $pending
     }
+    $dump = & $containerd --config $candidate config dump
+    $effective = $setting.Match($criCni.Match($dump -join "`n").Value)
+    if ($LASTEXITCODE -ne 0 -or !$effective.Groups['array'].Success -or $effective.Groups['dirs'].Value -notmatch $gateFirst) {
+        throw 'containerd must support bin_dirs and load the CAPOCI gate first. Check for CNI directory overrides in imported configs.'
+    }
+    if ($needsUpdate) {
+        $backup = "$config.capoci-original"
+        [IO.File]::Replace($pending, $config, $backup)
+        try {
+            Restart-Service containerd
+        } catch {
+            Copy-Item -LiteralPath $backup -Destination $config -Force
+            Start-Service containerd
+            throw
+        }
+    }
+} finally {
+    if ($needsUpdate) { Remove-Item -LiteralPath $pending -ErrorAction SilentlyContinue }
 }
 Write-Output "CAPOCI configured $adapterName ($($vnic.privateIp)) and installed the Calico startup gate"

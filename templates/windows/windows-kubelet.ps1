@@ -23,8 +23,7 @@ if ($WaitForContainerd -or $StartKubelet) {
     return
 }
 
-$headers = @{Authorization = 'Bearer Oracle'}
-$instance = Invoke-RestMethod -UseBasicParsing -TimeoutSec 5 -Headers $headers -Uri 'http://169.254.169.254/opc/v2/instance/'
+$instance = & (Join-Path $PSScriptRoot 'windows-calico-network.ps1') -GetInstance
 $name = $instance.displayName
 $id = $instance.id
 if ($name.Length -gt 253 -or $name -cnotmatch '^[a-z0-9](?:[-a-z0-9]*[a-z0-9])?(?:\.[a-z0-9](?:[-a-z0-9]*[a-z0-9])?)*$' -or
