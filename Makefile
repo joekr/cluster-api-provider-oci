@@ -360,11 +360,11 @@ release-manifests: $(KUSTOMIZE) $(RELEASE_DIR) ## Builds the manifests to publis
 	$(KUSTOMIZE) build config/default > $(RELEASE_DIR)/infrastructure-components.yaml
 
 .PHONY: generate-windows-template
-generate-windows-template:
+generate-windows-template: ## Regenerate the PowerShell blocks in the Windows VM release template.
 	go run ./hack/windows-bootstrap
 
 .PHONY: verify-windows-template
-verify-windows-template:
+verify-windows-template: ## Check the Windows VM template against its PowerShell sources.
 	go run ./hack/windows-bootstrap -check
 
 .PHONY: release-templates

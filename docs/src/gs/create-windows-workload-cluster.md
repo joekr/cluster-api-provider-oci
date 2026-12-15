@@ -252,6 +252,19 @@ Bootstrap waits for containerd before starting kubelet. When Windows reboots, th
 gate waits for the overlay and restores the routes that pod traffic and host readiness probes use.
 Install the [OCI Cloud Controller Manager][install-oci-ccm] on the workload cluster.
 
+### Update the VM bootstrap scripts
+
+Edit the PowerShell source files in `templates/windows/`. From the repository root, regenerate and
+check the marked blocks in `templates/cluster-template-windows-calico-vm.yaml`.
+
+```bash
+make generate-windows-template
+make verify-windows-template
+```
+
+Commit the updated template with the source scripts. Release packaging runs the verification target
+to catch drift and enforce the 10,240-character limit per script.
+
 
 [block-volume]: https://docs.oracle.com/en-us/iaas/Content/GSG/Tasks/addingstorage.htm
 [bm-shapes]: https://docs.oracle.com/en-us/iaas/Content/Compute/References/computeshapes.htm#bm-standard
