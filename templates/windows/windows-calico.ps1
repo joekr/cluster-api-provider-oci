@@ -1,4 +1,4 @@
-param([switch]$CheckReady)
+param([switch]$CheckReady, [switch]$WaitReady)
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -6,10 +6,10 @@ $adapterName = 'Ethernet 2'
 $gateDir = Join-Path $env:ProgramData 'CAPOCI\Calico'
 $addressFile = Join-Path $gateDir 'secondary-ip'
 
-if ($CheckReady) {
+function Test-CalicoReady {
     $boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToString('G')
     $calicoBoot = (Get-ItemProperty 'HKLM:\Software\Tigera\Calico' -Name LastBootTime -ErrorAction SilentlyContinue).LastBootTime
-    if ($calicoBoot -ne $boot) { exit 1 }
+    if ($calicoBoot -ne $boot) { return $false }
 
     $address = [IO.File]::ReadAllText($addressFile)
     $networks = Get-HnsNetwork
@@ -19,10 +19,19 @@ if ($CheckReady) {
     $overlay = @($networks | Where-Object {
         $_.Name -eq 'Calico' -and $_.Type -eq 'Overlay' -and $_.ManagementIP -eq $address
     })
-    $endpoint = @(Get-HnsEndpoint | Where-Object { $_.Name -eq 'Calico_ep' -and $_.VirtualNetworkName -eq 'Calico' })
-    if ($external.Count -ne 1 -or $overlay.Count -ne 1 -or $endpoint.Count -ne 1) { exit 1 }
-    & (Join-Path $gateDir 'windows-calico-network.ps1') -CheckReady -AdapterName $adapterName -Overlay $overlay[0]
-    exit $LASTEXITCODE
+    if ($external.Count -ne 1 -or $overlay.Count -ne 1) { return $false }
+    $null = & (Join-Path $gateDir 'windows-calico-network.ps1') -CheckReady -AdapterName $adapterName -Overlay $overlay[0]
+    return ($LASTEXITCODE -eq 0)
+}
+
+if ($WaitReady -or $CheckReady) {
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        if (Test-CalicoReady) { exit 0 }
+        if (!$WaitReady) { exit 1 }
+        Start-Sleep -Seconds 2
+    } while ($timer.Elapsed.TotalSeconds -lt 90)
+    exit 1
 }
 
 # The route to IMDS identifies the primary even when both VNICs use physical NIC 0.
@@ -111,15 +120,15 @@ internal static class CalicoStartupGate
         {
             string script = Path.Combine(Path.GetDirectoryName(shimDirectory.TrimEnd('\\')), "windows-calico.ps1");
             string powershell = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
-            var check = new ProcessStartInfo(powershell, "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"" + script + "\" -CheckReady");
+            var check = new ProcessStartInfo(powershell, "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"" + script + "\" -WaitReady");
             check.UseShellExecute = false;
             check.RedirectStandardOutput = true;
             check.RedirectStandardError = true;
             using (var process = Process.Start(check))
             {
                 var output = process.StandardOutput.ReadToEndAsync();
-                var errors = process.StandardError.ReadToEndAsync();
-                if (!process.WaitForExit(12000))
+                var errors = process.StandardError.BaseStream.CopyToAsync(Console.OpenStandardError());
+                if (!process.WaitForExit(95000))
                 {
                     process.Kill();
                     return Retry();
@@ -166,20 +175,20 @@ $config = Join-Path $env:ProgramFiles 'containerd\config.toml'
 $contents = [IO.File]::ReadAllText($config)
 $criCni = [regex]'(?ms)^[ \t]*\[plugins\.[''"]io\.containerd\.cri\.v1\.runtime[''"]\.cni\][^\r\n]*\r?\n.*?(?=^[ \t]*\[|\z)'
 $section = $criCni.Match($contents)
-$binDirs = [regex]'(?m)^(?<indent>[ \t]*)bin_dirs[ \t]*=[ \t]*\[(?<dirs>[^\r\n]+)\][ \t]*\r?$'
-$dirs = $binDirs.Match($section.Value)
-if (!$dirs.Success) { throw 'Windows Calico startup gate requires containerd 2.1+ with CRI CNI bin_dirs configured' }
+$pattern = '(?m)^(?<indent>[ \t]*)bin_dir(?:s[ \t]*=[ \t]*\[(?<dirs>[^\r\n]+)\]|[ \t]*=[ \t]*(?<dirs>"[^"\r\n]+"|''[^''\r\n]+''))[ \t]*(?=\r?$)'
+$dirs = [regex]::Match($section.Value, $pattern)
+if (!$dirs.Success) { throw 'Missing CRI CNI bin_dir or single-line bin_dirs' }
 
 $path = $gateBin.Replace('\', '/')
 if (!$dirs.Groups['dirs'].Value.TrimStart().StartsWith("'$path',")) {
     if ((Get-Service kubelet).Status -eq 'Running') { throw 'Install the Windows Calico startup gate before kubeadm joins the node' }
     $newLine = $dirs.Groups['indent'].Value + "bin_dirs = ['$path', " + $dirs.Groups['dirs'].Value + ']'
-    $newSection = $section.Value.Remove($dirs.Index, $dirs.Length).Insert($dirs.Index, $newLine)
-    $updated = $contents.Remove($section.Index, $section.Length).Insert($section.Index, $newSection)
+    $offset = $section.Index + $dirs.Index
+    $updated = $contents.Remove($offset, $dirs.Length).Insert($offset, $newLine)
     $pending = "$config.capoci-pending"
     [IO.File]::WriteAllText($pending, $updated)
-    & $containerd --config $pending config dump | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw 'containerd rejected the staged startup gate configuration' }
+    $dump = & $containerd --config $pending config dump
+    if ($LASTEXITCODE -ne 0 -or !($dump -match '^\s*bin_dirs\s*=')) { throw 'containerd must support bin_dirs' }
     $backup = "$config.capoci-original"
     [IO.File]::Replace($pending, $config, $backup)
     try {

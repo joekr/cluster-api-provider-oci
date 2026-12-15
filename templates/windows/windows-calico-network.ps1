@@ -23,6 +23,8 @@ if (!$CheckReady) {
     return
 }
 
+$endpoint = @(Get-HnsEndpoint | Where-Object { $_.Name -eq 'Calico_ep' -and $_.VirtualNetworkName -eq 'Calico' })
+if ($endpoint.Count -ne 1) { exit 1 }
 $Vnic = [IO.File]::ReadAllText($networkFile) | ConvertFrom-Json
 $address = @(Get-NetIPAddress -IPAddress $Vnic.privateIp -AddressFamily IPv4 -AddressState Preferred -ErrorAction SilentlyContinue |
     Where-Object InterfaceAlias -eq "vEthernet ($AdapterName)")
@@ -42,7 +44,7 @@ foreach ($prefix in ($prefixes | Sort-Object -Unique)) {
     if (!(Get-NetRoute @route -ErrorAction SilentlyContinue)) {
         # Another CNI ADD may install the same route concurrently.
         New-NetRoute @route -RouteMetric 1 -ErrorAction SilentlyContinue | Out-Null
-        if (!(Get-NetRoute @route -ErrorAction SilentlyContinue)) { exit 1 }
+        if (!(Get-NetRoute @route -ErrorAction SilentlyContinue)) { throw "Could not restore route $prefix through $($Vnic.virtualRouterIp)" }
     }
 }
 exit 0

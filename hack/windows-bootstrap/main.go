@@ -27,7 +27,7 @@ import (
 	"unicode/utf8"
 )
 
-const templatePath = "templates/cluster-template-windows-calico.yaml"
+const templatePath = "templates/cluster-template-windows-calico-vm.yaml"
 const maxFileCharacters = 10240
 
 var scripts = []string{"windows-kubelet.ps1", "windows-calico-network.ps1", "windows-calico.ps1"}
